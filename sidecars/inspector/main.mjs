@@ -201,6 +201,7 @@ if (isDirectRun) {
       if (prev.betaThinkingTranslate && !next.betaThinkingTranslate) stop.purgeTranslateCache?.();
       if ((prev.officePreview && !next.officePreview) || (prev.enabled && !next.enabled)) stop.disposeOfficePreview?.();
       stop.syncTitleRenamer?.();
+      stop.syncInactiveQuotaRefresher?.();
       if (next.currency && next.currency !== 'USD') void fxStore.refresh({ currency: next.currency }).catch(() => {});
       return next;
     },
