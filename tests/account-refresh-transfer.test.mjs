@@ -9,10 +9,12 @@ import { createAccountsStore } from '../lib/accounts.mjs';
 import { createQuotaTracker } from '../lib/quota.mjs';
 import { extractCredentialMeta } from '../lib/credential-vault.mjs';
 import {
+  buildAntigravityUserAgent,
   createInactiveQuotaRefresher,
   discoverAntigravityOAuthClients,
   extractOAuthMaterialFromFile,
   normalizeLicensesTier,
+  normalizeLoadCodeAssistTier,
   normalizeQuotaResponse,
   parseOAuthCredentialEnvelope
 } from '../lib/account-quota-refresh.mjs';
@@ -174,9 +176,19 @@ test('parseOAuthCredentialEnvelope, normalizeQuotaResponse (proto3 zero & untouc
     ]
   });
   assert.deepEqual(tier, { id: 'g1-ultra-tier', name: 'Google AI Ultra', upgradeSubscriptionText: 'Best plan' });
+
+  const lcaTier = normalizeLoadCodeAssistTier({
+    currentTier: { id: 'free-tier', name: 'Antigravity Starter Quota' },
+    paidTier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' }
+  });
+  assert.deepEqual(lcaTier, { id: 'g1-ultra-tier', name: 'Google AI Ultra' });
+
+  const ua = buildAntigravityUserAgent({ platform: 'darwin', arch: 'arm64', authMethod: 'consumer' });
+  assert.ok(ua.startsWith('antigravity/'), 'UA must identify Antigravity client');
+  assert.ok(ua.includes('aidev_client') && /cl=\d+/.test(ua), 'UA must include aidev_client and cl= so daily-cloudcode-pa returns Gemini quota');
 });
 
-test('createInactiveQuotaRefresher refreshes inactive accounts via AICode, caches tokens in memory, falls back to CCPA, handles 401/invalid_grant, and runs scheduled timer', async () => {
+test('createInactiveQuotaRefresher refreshes inactive accounts via daily-cloudcode-pa with aidev_client UA, caches tokens & projects in memory, falls back to AICode, handles 401/invalid_grant, and runs scheduled timer', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-inactive-refresh-'));
   let clock = Date.parse('2026-12-09T10:00:00Z');
   const envA = makeEnvelope({ email: 'alpha@example.com', refreshToken: '1//rt-alpha' });
@@ -212,7 +224,7 @@ test('createInactiveQuotaRefresher refreshes inactive accounts via AICode, cache
     const calls = [];
     let beta401Once = true;
     const mockFetcher = async (url, opts = {}) => {
-      calls.push({ url, method: opts.method || 'GET', auth: opts.headers?.Authorization || '' });
+      calls.push({ url, method: opts.method || 'GET', auth: opts.headers?.Authorization || '', ua: opts.headers?.['User-Agent'] || '', body: opts.body || '' });
       if (url === 'https://oauth2.googleapis.com/token') {
         const params = new URLSearchParams(opts.body);
         const rt = params.get('refresh_token');
@@ -221,37 +233,55 @@ test('createInactiveQuotaRefresher refreshes inactive accounts via AICode, cache
         }
         return jsonResponse(200, { access_token: `at:${rt}:${calls.length}`, expires_in: 3600 });
       }
-      if (url === 'https://aicode.googleapis.com/v1alpha:fetchQuotaStatus') {
+      if (url === 'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist') {
+        if (opts.headers.Authorization.includes('1//rt-beta')) {
+          return jsonResponse(200, {
+            cloudaicompanionProject: 'proj-beta-123',
+            currentTier: { id: 'free-tier', name: 'Antigravity Starter Quota' },
+            paidTier: { id: 'g1-pro-tier', name: 'Google AI Pro' }
+          });
+        }
+        return jsonResponse(403, { error: { code: 403 } });
+      }
+      if (url === 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary') {
         if (opts.headers.Authorization.includes('1//rt-beta')) {
           if (beta401Once) {
             beta401Once = false;
             return jsonResponse(401, { error: { code: 401 } });
           }
+          // Server requires aidev_client + cl= in UA and project in body to return real Gemini quota
+          const parsedBody = JSON.parse(opts.body || '{}');
+          assert.equal(parsedBody.project, 'proj-beta-123');
+          assert.ok(opts.headers['User-Agent'].includes('aidev_client'));
+          assert.match(opts.headers['User-Agent'], /cl=\d+/);
           return jsonResponse(200, {
-            buckets: [{ model: { modelId: 'gemini-3.8-flash' } }],
-            quotaSummary: {
-              groups: [
-                { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', refreshWindowLabel: '5h', remainingFraction: 0.64, resetTime: '2026-12-09T14:00:00Z' }] },
-                { displayName: 'Claude and GPT models', buckets: [{ bucketId: '3p-weekly', refreshWindowLabel: 'weekly', description: 'Exhausted', resetTime: '2026-12-12T08:00:00Z' }] }
-              ]
-            }
+            groups: [
+              { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.64, resetTime: '2026-12-09T14:00:00Z' }] },
+              { displayName: 'Claude and GPT models', buckets: [{ bucketId: '3p-weekly', window: 'weekly', description: 'Exhausted', resetTime: '2026-12-12T08:00:00Z' }] }
+            ]
           });
         }
-        // Gamma lacks aicode scope -> 403, should fallback to CCPA!
+        // Gamma gets 403 on CCPA -> falls back to AICode!
         if (opts.headers.Authorization.includes('1//rt-gamma')) {
           return jsonResponse(403, { error: { code: 403, status: 'PERMISSION_DENIED' } });
         }
       }
+      if (url === 'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary') {
+        return jsonResponse(403, { error: { code: 403 } });
+      }
+      if (url === 'https://aicode.googleapis.com/v1alpha:fetchQuotaStatus') {
+        return jsonResponse(200, {
+          buckets: [{ model: { modelId: 'gemini-3.8-flash' } }],
+          quotaSummary: {
+            groups: [
+              { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', refreshWindowLabel: '5h', remainingFraction: 0.88, resetTime: '2026-12-09T15:00:00Z' }] }
+            ]
+          }
+        });
+      }
       if (url === 'https://aicode.googleapis.com/v1alpha:fetchLicenses') {
         return jsonResponse(200, {
           licenses: [{ userTier: 'g1-pro-tier', tierDisplayName: 'Google AI Pro' }]
-        });
-      }
-      if (url === 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary') {
-        return jsonResponse(200, {
-          groups: [
-            { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.88, resetTime: '2026-12-09T15:00:00Z' }] }
-          ]
         });
       }
       return jsonResponse(404, {});
@@ -270,7 +300,7 @@ test('createInactiveQuotaRefresher refreshes inactive accounts via AICode, cache
       onUpdated: (snap, snaps) => updates.push({ snap, snaps })
     });
 
-    // 1. Batch refresh: skips active (alpha) and disabled (delta), refreshes beta (AICode after initial 401 -> no retry because fresh token? Wait: 401 on fresh token returns unauthorized! Let's test 401 retry when coming from cache below!)
+    // 1. Batch refresh: skips active (alpha) and disabled (delta), refreshes beta (daily-ccpa) and gamma (fallback to AICode)
     beta401Once = false;
     const res1 = await refresher.refreshAccounts();
     assert.equal(res1.refreshed, 2);
@@ -280,14 +310,14 @@ test('createInactiveQuotaRefresher refreshes inactive accounts via AICode, cache
     // Verify vault slot was NEVER modified!
     assert.equal(vault.slots.get(vault.targetFor(beta.id)), vaultBeforeB);
 
-    // Verify beta got Gemini 64%, Claude 0% (proto3 zero), and Pro tier from fetchLicenses!
+    // Verify beta got Gemini 64%, Claude 0% (proto3 zero), and Pro tier from loadCodeAssist paidTier!
     const afterBeta = store.list().accounts.find(a => a.id === beta.id);
     assert.equal(afterBeta.tier.id, 'g1-pro-tier');
     assert.equal(afterBeta.groups[0].buckets[0].remainingFraction, 0.64);
     assert.equal(afterBeta.groups[1].buckets[0].remainingFraction, 0);
     assert.equal(afterBeta.quotaObservedAtMs, clock);
 
-    // Verify gamma fell back to CCPA and got Gemini 88%
+    // Verify gamma fell back to AICode and got Gemini 88%
     const afterGamma = store.list().accounts.find(a => a.id === gamma.id);
     assert.equal(afterGamma.groups[0].buckets[0].remainingFraction, 0.88);
 
@@ -296,12 +326,14 @@ test('createInactiveQuotaRefresher refreshes inactive accounts via AICode, cache
     assert.equal(snaps['beta@example.com'].groups[0].buckets[0].remainingFraction, 0.64);
     assert.equal(snaps['gamma@example.com'].groups[0].buckets[0].remainingFraction, 0.88);
 
-    // 2. Second refresh 5 minutes later reuses cached access_token without calling oauth2.googleapis.com/token!
+    // 2. Second refresh 5 minutes later reuses cached access_token AND cached project without extra OAuth or loadCodeAssist calls!
     const tokenCallsBefore = calls.filter(c => c.url === 'https://oauth2.googleapis.com/token').length;
+    const lcaCallsBefore = calls.filter(c => c.url === 'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist').length;
     clock += 5 * 60_000;
     const res2 = await refresher.refreshAccount(beta.id);
     assert.equal(res2.refreshed, 1);
     assert.equal(calls.filter(c => c.url === 'https://oauth2.googleapis.com/token').length, tokenCallsBefore, 'Cached access_token must avoid OAuth token refresh');
+    assert.equal(calls.filter(c => c.url === 'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist').length, lcaCallsBefore, 'Cached project must avoid repeated loadCodeAssist calls');
 
     // 3. Cached token returning 401 triggers single forced refresh retry and succeeds
     beta401Once = true;
@@ -753,28 +785,28 @@ test('native-host RPC handles remote quota refresh, syncAccounts broadcast, expo
   let settingsValue = { ...DEFAULT_SETTINGS, enabled: true, multiAccount: true, autoRefreshInactiveQuotas: false, inactiveQuotaRefreshIntervalMinutes: 5 };
   const fetcherCalls = [];
   const accountQuotaFetcher = async (url, opts = {}) => {
-    fetcherCalls.push({ url, method: opts.method || 'GET', body: opts.body || '' });
+    fetcherCalls.push({ url, method: opts.method || 'GET', body: opts.body || '', ua: opts.headers?.['User-Agent'] || '' });
     if (url === 'https://oauth2.googleapis.com/token') {
       const rt = new URLSearchParams(opts.body).get('refresh_token') || '';
       return jsonResponse(200, { access_token: `at-${rt}`, expires_in: 3600 });
     }
-    if (url === 'https://aicode.googleapis.com/v1alpha:fetchQuotaStatus') {
+    if (url === 'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist') {
       return jsonResponse(200, {
-        buckets: [{ model: { modelId: 'gemini-3.1-pro-high' } }],
-        quotaSummary: {
-          groups: [
-            {
-              displayName: 'Gemini Models',
-              buckets: [
-                { bucketId: 'gemini-5h', remainingFraction: 0.72, resetTime: new Date(Date.now() + 3600_000).toISOString(), refreshWindowLabel: '5h', description: 'active' }
-              ]
-            }
-          ]
-        }
+        cloudaicompanionProject: 'proj-bob',
+        paidTier: { id: 'g1-pro-tier', name: 'Google AI Pro' }
       });
     }
-    if (url === 'https://aicode.googleapis.com/v1alpha:fetchLicenses') {
-      return jsonResponse(200, { licenses: [{ userTier: 'g1-pro-tier', tierDisplayName: 'Google AI Pro' }] });
+    if (url === 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary') {
+      return jsonResponse(200, {
+        groups: [
+          {
+            displayName: 'Gemini Models',
+            buckets: [
+              { bucketId: 'gemini-5h', remainingFraction: 0.72, resetTime: new Date(Date.now() + 3600_000).toISOString(), window: '5h', description: 'active' }
+            ]
+          }
+        ]
+      });
     }
     return jsonResponse(404, {});
   };
@@ -847,7 +879,7 @@ test('native-host RPC handles remote quota refresh, syncAccounts broadcast, expo
   assert.ok(bobAfter, 'bob must be present in refreshed accounts list');
   assert.equal(bobAfter.groups[0].buckets[0].remainingFraction, 0.72);
   assert.equal(bobAfter.tier?.id, 'g1-pro-tier');
-  assert.ok(fetcherCalls.some(c => c.url === 'https://aicode.googleapis.com/v1alpha:fetchQuotaStatus'));
+  assert.ok(fetcherCalls.some(c => c.url === 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary' && c.ua.includes('aidev_client')));
   assert.ok(syncBroadcasts.length >= 1, 'Remote refresh should broadcast updated accounts to Hub');
 
   // Export encrypted bundle via RPC
